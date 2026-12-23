@@ -1,0 +1,487 @@
+import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
+import Combine
+import SwiftUI
+
+@main
+struct MacInBox {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        let delegate = AppController()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}
+
+@MainActor
+final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let settings = Preferences()
+    private let cleaner = Cleaner()
+    private let picker = Picker()
+    private lazy var input = InputFilter { [weak self] type, event in
+        self?.handleInput(type: type, event: event) ?? false
+    }
+    private var statusItem: NSStatusItem?
+    private var settingsWindow: NSWindow?
+    private var changes: AnyCancellable?
+    private var observers: [NSObjectProtocol] = []
+    private var pollTimer: Timer?
+    private var previewTimer: Timer?
+    private var tabGesture: TabGesture?
+    private var recentApps: [NSRunningApplication] = []
+    private var consumeTabUp = false
+    private var releasingCleanKey: UInt16?
+    private var releaseTimer: Timer?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.title = "MacInBox"
+        statusItem.button?.toolTip = "MacInBox"
+        let menu = NSMenu()
+        menu.delegate = self
+        statusItem.menu = menu
+        self.statusItem = statusItem
+
+        cleaner.onFinish = { [weak self] key in self?.finishCleaning(releasing: key) }
+        picker.onClose = { [weak self] in self?.tabGesture = nil }
+        picker.onChoose = { target in
+            DispatchQueue.main.async {
+                WindowInventory.focus(target) { success in
+                    if !success { NSSound.beep() }
+                }
+            }
+        }
+
+        if ProcessInfo.processInfo.arguments.contains("--smoke-test") {
+            smokeTest()
+            return
+        }
+
+        changes = settings.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { self?.refreshServices() }
+        }
+        let workspace = NSWorkspace.shared.notificationCenter
+        if let front = NSWorkspace.shared.frontmostApplication { remember(front) }
+        observers.append(workspace.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+                                               object: nil, queue: .main) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            MainActor.assumeIsolated { self?.remember(app) }
+        })
+        observers.append(workspace.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.picker.close()
+                self?.refreshPreviews()
+            }
+        })
+        observers.append(workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.cleaner.finish() }
+        })
+        pollTimer = schedule(every: 1) { [weak self] in self?.refreshInput() }
+        previewTimer = schedule(every: 5) { [weak self] in self?.refreshPreviews() }
+        refreshServices()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        pollTimer?.invalidate()
+        previewTimer?.invalidate()
+        releaseTimer?.invalidate()
+        observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        observers.removeAll()
+        cleaner.onFinish = nil
+        cleaner.finish()
+        input.stop()
+        picker.close()
+        picker.clearPreviews()
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        if settings.showCleaner {
+            addMenuItem("Mode nettoyage…", action: #selector(showCleaner), image: "sparkles", to: menu)
+        }
+        if settings.showSwitcher {
+            addMenuItem("Vue des fenêtres", action: #selector(showPicker), image: "macwindow.on.rectangle", to: menu)
+        }
+        if settings.showCleaner || settings.showSwitcher { menu.addItem(.separator()) }
+        addMenuItem("Réglages…", action: #selector(showSettings), key: ",", to: menu)
+        addMenuItem("Quitter MacInBox", action: #selector(NSApplication.terminate(_:)), key: "q", to: menu)
+    }
+
+    private func addMenuItem(_ title: String, action: Selector, key: String = "", image: String? = nil, to menu: NSMenu) {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.target = action == #selector(NSApplication.terminate(_:)) ? NSApp : self
+        if let image { item.image = NSImage(systemSymbolName: image, accessibilityDescription: nil) }
+        menu.addItem(item)
+    }
+
+    @objc private func showCleaner() {
+        guard !cleaner.isActive else { return }
+        let prompt = NSAlert()
+        prompt.messageText = "Mode nettoyage"
+        prompt.informativeText = "L’écran devient noir pendant \(settings.cleaningDuration) secondes. Le clavier et les dispositifs de pointage sont neutralisés. Maintiens \(settings.unlock.label) pendant 3 secondes pour sortir plus tôt."
+        prompt.addButton(withTitle: "Démarrer")
+        prompt.addButton(withTitle: "Annuler")
+        NSApp.activate()
+        guard prompt.runModal() == .alertFirstButtonReturn else { return }
+        // Let the confirmation click and Return key transition finish first.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.startCleaning() }
+    }
+
+    private func startCleaning() {
+        guard AXIsProcessTrusted() else {
+            authorizeAccessibility()
+            return
+        }
+        picker.close()
+        tabGesture = nil
+        finishReleasingCleanKey()
+        guard input.install(pointer: true) else {
+            showAlert("Mode nettoyage indisponible", "macOS a refusé le filtre d’événements. Vérifie l’Accessibilité dans les Réglages système, puis relance MacInBox.")
+            return
+        }
+        cleaner.start(shortcut: settings.unlock, duration: TimeInterval(settings.cleaningDuration))
+        if !cleaner.isActive { refreshInput() }
+    }
+
+    @objc private func showPicker() {
+        guard !cleaner.isActive else { return }
+        guard AXIsProcessTrusted() else {
+            authorizeAccessibility()
+            return
+        }
+        picker.open(scope: nil, step: nil, includePreviews: settings.previewsEnabled)
+    }
+
+    @objc private func showSettings() {
+        if settingsWindow == nil {
+            let view = SettingsView(preferences: settings, checkPermissions: refreshServices,
+                                    authorizeAccessibility: authorizeAccessibility, authorizeCapture: authorizeCapture)
+            let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+            window.title = "Réglages de MacInBox"
+            window.styleMask = [.titled, .closable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            settingsWindow = window
+        }
+        NSApp.activate()
+        settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    private func authorizeAccessibility() {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        if AXIsProcessTrustedWithOptions(options) {
+            refreshServices()
+        } else {
+            openPrivacySettings("Privacy_Accessibility")
+        }
+    }
+
+    private func authorizeCapture() {
+        settings.previewsEnabled = true
+        if CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() {
+            refreshPreviews()
+        } else {
+            openPrivacySettings("Privacy_ScreenCapture")
+        }
+    }
+
+    private func openPrivacySettings(_ section: String) {
+        let privacy = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension"
+        let workspace = NSWorkspace.shared
+        if let page = URL(string: privacy + "?" + section), workspace.open(page) { return }
+        if let generalPage = URL(string: privacy), workspace.open(generalPage) { return }
+        showAlert("Ouvre les Réglages Système", "Dans Confidentialité et sécurité, sélectionne l’autorisation concernée, puis active MacInBox.")
+    }
+
+    private func showAlert(_ title: String, _ detail: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.addButton(withTitle: "OK")
+        NSApp.activate()
+        alert.runModal()
+    }
+
+    private func refreshServices() {
+        refreshInput()
+        if !settings.previewsEnabled { picker.clearPreviews() }
+        else { refreshPreviews() }
+    }
+
+    private func finishCleaning(releasing key: UInt16?) {
+        guard let key, input.isEnabled else { refreshInput(); return }
+        // Keep swallowing repeats until the exit key is released. Pointer events
+        // pass through as soon as the black shields are gone.
+        releasingCleanKey = key
+        let timer = Timer(timeInterval: 5, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.finishReleasingCleanKey() }
+        }
+        releaseTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func finishReleasingCleanKey() {
+        guard releasingCleanKey != nil else { return }
+        releasingCleanKey = nil
+        releaseTimer?.invalidate()
+        releaseTimer = nil
+        refreshInput()
+    }
+
+    private func refreshInput() {
+        if cleaner.isActive {
+            if !input.isEnabled || !AXIsProcessTrusted() { cleaner.finish() }
+            return
+        }
+        if releasingCleanKey != nil, input.isEnabled { return }
+        if settings.switcherEnabled && AXIsProcessTrusted() {
+            _ = input.install(pointer: false)
+        } else {
+            input.stop()
+            if tabGesture != nil { picker.close() }
+            tabGesture = nil
+            consumeTabUp = false
+        }
+    }
+
+    private func refreshPreviews() {
+        if settings.previewsEnabled && settings.switcherEnabled && !cleaner.isActive {
+            picker.refreshPreviews()
+        }
+    }
+
+    private func handleInput(type: CGEventType, event: CGEvent) -> Bool {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            DispatchQueue.main.async { [weak self] in self?.refreshInput() }
+            return false
+        }
+        if cleaner.isActive { return cleaner.handle(type: type, event: event) }
+        if let key = releasingCleanKey,
+           (type == .keyDown || type == .keyUp), event.keyCode == key {
+            if type == .keyUp {
+                DispatchQueue.main.async { [weak self] in self?.finishReleasingCleanKey() }
+            }
+            return true
+        }
+        guard settings.switcherEnabled else { return false }
+
+        if type == .flagsChanged {
+            let modifiers = event.shortcutModifiers
+            let timestamp = event.timestamp
+            DispatchQueue.main.async { [weak self] in self?.finishTabGesture(modifiers: modifiers, timestamp: timestamp) }
+            return false
+        }
+        if type == .keyUp, event.keyCode == UInt16(kVK_Tab), consumeTabUp {
+            consumeTabUp = false
+            return true
+        }
+        guard type == .keyDown, event.keyCode == UInt16(kVK_Tab) else { return false }
+        let modifiers = event.shortcutModifiers.subtracting(.shift)
+        guard modifiers == .command || modifiers == .option else { return false }
+        consumeTabUp = true
+        let step = event.shortcutModifiers.contains(.shift) ? -1 : 1
+        let timestamp = event.timestamp
+        DispatchQueue.main.async { [weak self] in
+            self?.pressTab(modifier: modifiers, step: step, timestamp: timestamp)
+        }
+        return true
+    }
+
+    private func pressTab(modifier: NSEvent.ModifierFlags, step: Int, timestamp: CGEventTimestamp) {
+        guard settings.switcherEnabled, !cleaner.isActive else { return }
+        if var gesture = tabGesture, gesture.modifier == modifier {
+            // A second Tab means the user is cycling, even inside the initial delay.
+            gesture.hasCycled = true
+            tabGesture = gesture
+            if !picker.isVisible { presentPicker(for: gesture) }
+            picker.move(by: step)
+            return
+        }
+
+        let sourcePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard modifier != .option || sourcePID != nil else { return }
+        picker.close()
+        let gesture = TabGesture(modifier: modifier, startedAt: timestamp, sourcePID: sourcePID, initialStep: step)
+        tabGesture = gesture
+        if gesture.waitsForPicker {
+            DispatchQueue.main.asyncAfter(deadline: .now() + TabGesture.pickerDelay) { [weak self] in
+                guard let self, let current = self.tabGesture, current.id == gesture.id,
+                      !current.hasCycled else { return }
+                self.presentPicker(for: current)
+            }
+        } else {
+            presentPicker(for: gesture)
+        }
+    }
+
+    private func presentPicker(for gesture: TabGesture) {
+        picker.open(scope: gesture.modifier == .option ? gesture.sourcePID : nil, step: gesture.initialStep,
+                    includePreviews: settings.previewsEnabled)
+    }
+
+    private func finishTabGesture(modifiers: NSEvent.ModifierFlags, timestamp: CGEventTimestamp) {
+        guard let gesture = tabGesture, !modifiers.contains(gesture.modifier) else { return }
+        tabGesture = nil
+        if gesture.isQuickSwitch(releasedAt: timestamp) {
+            picker.close()
+            if gesture.modifier == .command {
+                activatePreviousApp(excluding: gesture.sourcePID)
+            } else if let pid = gesture.sourcePID {
+                picker.switchToNextWindow(in: pid, includePreviews: settings.previewsEnabled)
+            }
+        } else {
+            if !picker.isVisible { presentPicker(for: gesture) }
+            picker.commit()
+        }
+    }
+
+    private func remember(_ app: NSRunningApplication) {
+        guard app.activationPolicy == .regular else { return }
+        recentApps.removeAll { $0 == app || $0.isTerminated }
+        recentApps.insert(app, at: 0)
+        if recentApps.count > 16 { recentApps.removeLast() }
+    }
+
+    private func activatePreviousApp(excluding sourcePID: pid_t?) {
+        let previous = recentApps.first { !$0.isTerminated && $0.processIdentifier != sourcePID }
+        let fallback = previous == nil ? WindowInventory.onScreen().first { $0.pid != sourcePID } : nil
+        guard let target = previous ?? fallback.flatMap({ NSRunningApplication(processIdentifier: $0.pid) }) else { return }
+        if NSApp.isActive { NSApp.yieldActivation(to: target) }
+        if target.isHidden { target.unhide() }
+        target.activate(options: [])
+    }
+
+    private func schedule(every interval: TimeInterval, action: @escaping @MainActor () -> Void) -> Timer {
+        let timer = Timer(timeInterval: interval, repeats: true) { _ in
+            Task { @MainActor in action() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        return timer
+    }
+
+    private func smokeTest() {
+        guard let menu = statusItem?.menu, let screen = NSScreen.main else {
+            print("MacInBox smoke: no GUI")
+            exit(1)
+        }
+        menuNeedsUpdate(menu)
+        let expectedVisibleItems = 2 + (settings.showCleaner ? 1 : 0) + (settings.showSwitcher ? 1 : 0)
+        guard menu.items.filter({ !$0.isSeparatorItem }).count == expectedVisibleItems else { exit(2) }
+        picker.open(scope: nil, step: nil, includePreviews: false)
+        guard picker.isVisible else { exit(3) }
+        picker.close()
+        let model = PickerModel()
+        model.entries = [
+            WindowCandidate(id: 1, pid: 1, appName: "Finder", title: "Dossier",
+                            bounds: .zero, onScreen: true, icon: nil),
+            WindowCandidate(id: 2, pid: 2, appName: "Safari", title: "Écran",
+                            bounds: .zero, onScreen: false, icon: nil)
+        ]
+        model.selection = 1
+        model.move(-5)
+        guard model.selectedWindow?.id == 2 else { exit(4) }
+        model.query = "safari ecran"
+        guard model.filtered.map(\.id) == [2] else { exit(5) }
+        smokeTestInventory()
+        smokeTestTabGestures()
+
+        // Check the visible countdown without installing a system input filter.
+        var countdownSteps = 0
+        cleaner.onFinish = { _ in
+            guard countdownSteps == 6 else { exit(7) }
+            print("MacInBox smoke: menu, picker and countdown 5–1 on \(Int(screen.frame.width))×\(Int(screen.frame.height))")
+            NSApp.terminate(nil)
+        }
+        cleaner.start(shortcut: settings.unlock, duration: 5.4)
+        guard cleaner.isActive else { exit(6) }
+        for (index, expected) in ["", "5", "4", "3", "2", "1"].enumerated() {
+            let delay = index == 0 ? 0.1 : Double(index) - 0.25
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                let panels = NSApp.windows.filter { $0.isVisible && $0.level == .screenSaver }
+                let labels = panels.compactMap { panel in
+                    panel.contentView?.subviews.compactMap { $0 as? NSTextField }.first
+                }
+                guard panels.count == NSScreen.screens.count, labels.count == panels.count,
+                      labels.allSatisfy({ $0.stringValue == expected && $0.isHidden == expected.isEmpty }) else {
+                    print("MacInBox smoke: unexpected countdown at step \(index)")
+                    exit(8)
+                }
+                countdownSteps += 1
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { exit(9) }
+    }
+
+    private func smokeTestInventory() {
+        let live = CGRect(x: 0, y: 33, width: 1728, height: 1084)
+        let otherSpace = CGRect(x: 120, y: 100, width: 1000, height: 720)
+        let frames = [live, CGRect(x: 0, y: 617, width: 500, height: 500),
+                      CGRect(x: 464, y: 275, width: 800, height: 600), live, otherSpace]
+        let surfaces = frames.enumerated().map { index, frame in
+            WindowCandidate(id: CGWindowID(index + 1), pid: 1, appName: "Claude",
+                            title: "", bounds: frame, onScreen: index == 0, icon: nil)
+        }
+        let main = WindowInventory.AccessibleWindow(title: "Fenêtre principale", bounds: live)
+        let secondary = WindowInventory.AccessibleWindow(title: "Autre Space", bounds: otherSpace)
+        let confirmed = WindowInventory.reconcile(surfaces, with: [main, secondary], capturedIDs: [])
+        guard confirmed.map(\.id) == [1, 5] else { exit(10) }
+        let remembered = WindowInventory.reconcile(surfaces, with: [main], capturedIDs: [5])
+        guard remembered.map(\.id) == [1, 5] else { exit(11) }
+
+        var titled = surfaces
+        titled[0].title = main.title
+        titled[3].title = "Deuxième fenêtre de même taille"
+        guard WindowInventory.reconcile(titled, with: [main], capturedIDs: []).map(\.id) == [1, 4] else { exit(12) }
+        smokeTestChromeWindowMatching(bounds: live)
+
+        let claude = WindowInventory.snapshot().filter { $0.appName == "Claude" }
+        if !claude.isEmpty {
+            let visible = claude.filter { $0.isKnownWindow(capturedIDs: []) }
+            print("MacInBox smoke: Claude \(claude.count) Quartz entries → \(visible.count) initial picker tiles")
+        }
+        print("MacInBox smoke: window inventory regression checks passed")
+    }
+
+    private func smokeTestChromeWindowMatching(bounds: CGRect) {
+        let app = "Google Chrome"
+        let first = WindowCandidate(id: 1, pid: 1, appName: app, title: "", bounds: bounds, onScreen: true, icon: nil)
+        let second = WindowCandidate(id: 2, pid: 1, appName: app, title: "", bounds: bounds, onScreen: true, icon: nil)
+        let titleA = "Page A - Google Chrome – Perso"
+        let titleB = "Page B - Google Chrome – Travail"
+        var accessible = [WindowInventory.AccessibleWindow(title: titleB, bounds: bounds),
+                          WindowInventory.AccessibleWindow(title: titleA, bounds: bounds, isFocused: true)]
+        let windows = WindowInventory.reconcile([first, second], with: accessible, capturedIDs: [], frontID: 1)
+        guard windows.map(\.title) == [titleA, titleB],
+              WindowInventory.matchingWindow(second, among: accessible, currentWindow: first) == 0 else { exit(16) }
+
+        accessible[0].isFocused = true
+        accessible[1].isFocused = false
+        guard WindowInventory.matchingWindow(first, among: accessible, currentWindow: second) == 1,
+              WindowInventory.matchingMenuItem(["Page A", "Page B"], title: titleB, appName: app) == 1,
+              WindowInventory.matchingMenuItem(["Page B", "Page B"], title: titleB, appName: app) == nil else { exit(17) }
+        let third = WindowCandidate(id: 3, pid: 1, appName: app, title: "", bounds: bounds, onScreen: false, icon: nil)
+        let threeWindows = [
+            WindowInventory.AccessibleWindow(title: titleB, bounds: bounds, id: 2),
+            WindowInventory.AccessibleWindow(title: titleA, bounds: bounds, isFocused: true, id: 1),
+            WindowInventory.AccessibleWindow(title: titleA, bounds: bounds, id: 3)
+        ]
+        guard WindowInventory.matchingWindow(third, among: threeWindows, currentWindow: first) == 2,
+              WindowInventory.reconcile([first, second, third], with: threeWindows,
+                                        capturedIDs: [], frontID: 1).map(\.id) == [1, 2, 3] else { exit(18) }
+        print("MacInBox smoke: overlapping Chrome windows and Window menu checks passed")
+    }
+
+    private func smokeTestTabGestures() {
+        var command = TabGesture(modifier: .command, startedAt: 1_000_000_000, sourcePID: 1, initialStep: 1)
+        guard command.waitsForPicker, command.isQuickSwitch(releasedAt: 1_075_000_000),
+              !command.isQuickSwitch(releasedAt: 1_160_000_000) else { exit(13) }
+        command.hasCycled = true
+        guard !command.isQuickSwitch(releasedAt: 1_075_000_000) else { exit(14) }
+        let option = TabGesture(modifier: .option, startedAt: command.startedAt, sourcePID: 1, initialStep: 1)
+        guard option.waitsForPicker, option.isQuickSwitch(releasedAt: 1_075_000_000),
+              !option.isQuickSwitch(releasedAt: 1_160_000_000) else { exit(15) }
+        print("MacInBox smoke: quick Command-Tab, hold and Option-Tab checks passed")
+    }
+}
