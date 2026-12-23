@@ -50,6 +50,7 @@ final class Preferences: ObservableObject {
     @Published var showSwitcher = true { didSet { defaults.set(showSwitcher, forKey: "showSwitcher") } }
     @Published var switcherEnabled = false { didSet { defaults.set(switcherEnabled, forKey: "switcherEnabled") } }
     @Published var previewsEnabled = false { didSet { defaults.set(previewsEnabled, forKey: "previewsEnabled") } }
+    @Published var autoCheckUpdates = true { didSet { defaults.set(autoCheckUpdates, forKey: "autoCheckUpdates") } }
     @Published var unlock = UnlockShortcut.initial {
         didSet {
             defaults.set(Int(unlock.keyCode), forKey: "unlockKey")
@@ -68,6 +69,7 @@ final class Preferences: ObservableObject {
         self.showSwitcher = defaults.object(forKey: "showSwitcher") as? Bool ?? true
         self.switcherEnabled = defaults.bool(forKey: "switcherEnabled")
         self.previewsEnabled = defaults.bool(forKey: "previewsEnabled")
+        self.autoCheckUpdates = defaults.object(forKey: "autoCheckUpdates") as? Bool ?? true
         if let key = defaults.object(forKey: "unlockKey") as? Int,
            let keyCode = UInt16(exactly: key),
            let modifiers = defaults.object(forKey: "unlockModifiers") as? Int,
@@ -80,17 +82,82 @@ final class Preferences: ObservableObject {
 
 struct SettingsView: View {
     @ObservedObject var preferences: Preferences
+    @ObservedObject var updater: AppUpdater
     @State private var recorder: Any?
     @State private var recording = false
     @State private var invalidShortcut = false
+    @State private var inApplications = AppLocation.isInApplications()
+    @State private var loginItemState = LoginItemManager.state
+    @State private var loginItemError: String?
     @State private var accessibility = AXIsProcessTrusted()
     @State private var screenCapture = CGPreflightScreenCaptureAccess()
     let checkPermissions: () -> Void
     let authorizeAccessibility: () -> Void
     let authorizeCapture: () -> Void
+    let installToApplications: () -> Void
 
     var body: some View {
         Form {
+            Section("Application") {
+                LabeledContent("Version") {
+                    Text(updater.currentVersionString).foregroundStyle(.secondary)
+                }
+                if !inApplications {
+                    LabeledContent("Emplacement") {
+                        Button("Installer dans Applications…", action: installToApplications)
+                    }
+                    Text("Installe MacInBox dans /Applications pour activer le lancement au démarrage et simplifier les mises à jour.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Toggle("Lancer au démarrage de macOS", isOn: Binding(
+                        get: { loginItemState == .enabled || loginItemState == .requiresApproval },
+                        set: { enabled in
+                            do {
+                                try LoginItemManager.setEnabled(enabled)
+                                loginItemError = nil
+                            } catch {
+                                loginItemError = error.localizedDescription
+                            }
+                            loginItemState = LoginItemManager.state
+                        }
+                    ))
+                    if loginItemState == .requiresApproval {
+                        HStack {
+                            Text("Approbation requise dans les Réglages Système.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Ouvrir…") { LoginItemManager.openSystemSettings() }
+                        }
+                    }
+                    if let loginItemError {
+                        Text(loginItemError).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Toggle("Vérifier automatiquement les mises à jour", isOn: $preferences.autoCheckUpdates)
+                LabeledContent("Mises à jour GitHub") {
+                    switch updater.status {
+                    case .checking:
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Vérification…").foregroundStyle(.secondary)
+                        }
+                    case .installing:
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Installation…").foregroundStyle(.secondary)
+                        }
+                    case .available(let update):
+                        Button("Installer \(update.version.description)…") { updater.promptToInstall(update) }
+                    default:
+                        Button("Vérifier maintenant…") { updater.checkForUpdates(interactive: true) }
+                    }
+                }
+                if updater.status == .upToDate {
+                    Text("MacInBox est à jour.").font(.caption).foregroundStyle(.secondary)
+                } else if case .error(let message) = updater.status {
+                    Text(message).font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Section("Barre des menus") {
                 Toggle("Afficher Mode nettoyage", isOn: $preferences.showCleaner)
                 Toggle("Afficher Vue des fenêtres", isOn: $preferences.showSwitcher)
@@ -133,13 +200,15 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .padding(8)
-        .frame(width: 520, height: 565)
+        .frame(width: 520, height: 640)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in stopRecording() }
         .onDisappear(perform: stopRecording)
     }
 
     private func refresh() {
+        inApplications = AppLocation.isInApplications()
+        loginItemState = LoginItemManager.state
         accessibility = AXIsProcessTrusted()
         screenCapture = CGPreflightScreenCaptureAccess()
         checkPermissions()

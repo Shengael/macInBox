@@ -20,6 +20,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settings = Preferences()
     private let cleaner = Cleaner()
     private let picker = Picker()
+    private let updater = AppUpdater()
     private lazy var input = InputFilter { [weak self] type, event in
         self?.handleInput(type: type, event: event) ?? false
     }
@@ -29,6 +30,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var observers: [NSObjectProtocol] = []
     private var pollTimer: Timer?
     private var previewTimer: Timer?
+    private var updateTimer: Timer?
     private var tabGesture: TabGesture?
     private var recentApps: [NSRunningApplication] = []
     private var consumeTabUp = false
@@ -80,12 +82,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         })
         pollTimer = schedule(every: 1) { [weak self] in self?.refreshInput() }
         previewTimer = schedule(every: 5) { [weak self] in self?.refreshPreviews() }
+        updateTimer = schedule(every: 6 * 3600) { [weak self] in
+            guard let self, self.settings.autoCheckUpdates, !self.cleaner.isActive else { return }
+            self.updater.checkAutomaticallyIfNeeded(enabled: true)
+        }
         refreshServices()
+        handlePostLaunchChecks()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         pollTimer?.invalidate()
         previewTimer?.invalidate()
+        updateTimer?.invalidate()
         releaseTimer?.invalidate()
         observers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         observers.removeAll()
@@ -106,6 +114,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if settings.showCleaner || settings.showSwitcher { menu.addItem(.separator()) }
         addMenuItem("Réglages…", action: #selector(showSettings), key: ",", to: menu)
+        if let update = updater.availableUpdate {
+            addMenuItem("Mise à jour disponible (\(update.version))…", action: #selector(checkUpdatesFromMenu),
+                        image: "arrow.down.circle.fill", to: menu)
+        } else {
+            addMenuItem("Vérifier les mises à jour…", action: #selector(checkUpdatesFromMenu), to: menu)
+        }
         addMenuItem("Quitter MacInBox", action: #selector(NSApplication.terminate(_:)), key: "q", to: menu)
     }
 
@@ -156,8 +170,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func showSettings() {
         if settingsWindow == nil {
-            let view = SettingsView(preferences: settings, checkPermissions: refreshServices,
-                                    authorizeAccessibility: authorizeAccessibility, authorizeCapture: authorizeCapture)
+            let view = SettingsView(preferences: settings, updater: updater, checkPermissions: refreshServices,
+                                    authorizeAccessibility: authorizeAccessibility, authorizeCapture: authorizeCapture,
+                                    installToApplications: installToApplications)
             let window = NSWindow(contentViewController: NSHostingController(rootView: view))
             window.title = "Réglages de MacInBox"
             window.styleMask = [.titled, .closable]
@@ -167,6 +182,52 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         NSApp.activate()
         settingsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func checkUpdatesFromMenu() {
+        guard !cleaner.isActive else { return }
+        if let update = updater.availableUpdate {
+            updater.promptToInstall(update)
+        } else {
+            updater.checkForUpdates(interactive: true)
+        }
+    }
+
+    private func installToApplications() {
+        guard !cleaner.isActive else { return }
+        do {
+            try updater.installCurrentBundleToApplications()
+        } catch {
+            showAlert("Installation impossible", error.localizedDescription)
+        }
+    }
+
+    private func handlePostLaunchChecks() {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: AppUpdater.hadAccessibilityKey) != nil {
+            let wasTrusted = defaults.bool(forKey: AppUpdater.hadAccessibilityKey)
+            defaults.removeObject(forKey: AppUpdater.hadAccessibilityKey)
+            defaults.removeObject(forKey: AppUpdater.updatedFromVersionKey)
+            if wasTrusted && !AXIsProcessTrusted() {
+                showSettings()
+            }
+        } else if AppLocation.shouldPromptInstallOnLaunch() {
+            let prompt = NSAlert()
+            prompt.messageText = "Installer MacInBox dans Applications ?"
+            prompt.informativeText = "Déplacer MacInBox dans /Applications permet d’activer le lancement au démarrage de macOS et de gérer les mises à jour depuis GitHub."
+            prompt.addButton(withTitle: "Installer dans Applications")
+            prompt.addButton(withTitle: "Plus tard")
+            NSApp.activate()
+            if prompt.runModal() == .alertFirstButtonReturn {
+                installToApplications()
+                return
+            }
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, self.settings.autoCheckUpdates, !self.cleaner.isActive else { return }
+            self.updater.checkAutomaticallyIfNeeded(enabled: true)
+        }
     }
 
     private func authorizeAccessibility() {
@@ -367,7 +428,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             exit(1)
         }
         menuNeedsUpdate(menu)
-        let expectedVisibleItems = 2 + (settings.showCleaner ? 1 : 0) + (settings.showSwitcher ? 1 : 0)
+        let expectedVisibleItems = 3 + (settings.showCleaner ? 1 : 0) + (settings.showSwitcher ? 1 : 0)
         guard menu.items.filter({ !$0.isSeparatorItem }).count == expectedVisibleItems else { exit(2) }
         picker.open(scope: nil, step: nil, includePreviews: false)
         guard picker.isVisible else { exit(3) }
@@ -386,6 +447,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard model.filtered.map(\.id) == [2] else { exit(5) }
         smokeTestInventory()
         smokeTestTabGestures()
+        smokeTestUpdater()
 
         // Check the visible countdown without installing a system input filter.
         var countdownSteps = 0
@@ -483,5 +545,76 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard option.waitsForPicker, option.isQuickSwitch(releasedAt: 1_075_000_000),
               !option.isQuickSwitch(releasedAt: 1_160_000_000) else { exit(15) }
         print("MacInBox smoke: quick Command-Tab, hold and Option-Tab checks passed")
+    }
+
+    private func smokeTestUpdater() {
+        guard let v01 = AppVersion("0.1"),
+              let v010 = AppVersion("v0.1.0"),
+              let v020 = AppVersion("v0.2.0"),
+              let v0100 = AppVersion("0.10.0"),
+              let vPre = AppVersion("0.2.0-beta.1"),
+              v01 == v010, v020 > v010, v0100 > v020, v020 > vPre,
+              AppVersion("invalid") == nil, AppVersion("1.0.0-") == nil else {
+            exit(19)
+        }
+
+        let userApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/MacInBox.app")
+        guard AppLocation.isInApplications(URL(fileURLWithPath: "/Applications/MacInBox.app")),
+              AppLocation.isInApplications(userApps),
+              !AppLocation.isInApplications(URL(fileURLWithPath: "/tmp/MacInBox.app")) else {
+            exit(20)
+        }
+
+        guard (try? AppUpdater.evaluateRelease(data: Data(), statusCode: 404, currentVersion: "0.1.0")) == nil else {
+            exit(21)
+        }
+
+        let samePayload = Data("""
+        {"tag_name":"v0.1.0","html_url":"https://github.com/Shengael/macInBox/releases/tag/v0.1.0","draft":false,"prerelease":false,"assets":[]}
+        """.utf8)
+        let prePayload = Data("""
+        {"tag_name":"v0.2.0-beta.1","html_url":"https://github.com/Shengael/macInBox/releases/tag/v0.2.0-beta.1","draft":false,"prerelease":true,"assets":[]}
+        """.utf8)
+        let newerPayload = Data("""
+        {"tag_name":"v0.2.0","body":"Notes","html_url":"https://github.com/Shengael/macInBox/releases/tag/v0.2.0","draft":false,"prerelease":false,"assets":[{"name":"MacInBox.zip","browser_download_url":"https://github.com/Shengael/macInBox/releases/download/v0.2.0/MacInBox.zip"}]}
+        """.utf8)
+        let untrustedPayload = Data("""
+        {"tag_name":"v0.2.0","html_url":"https://github.com/Shengael/macInBox/releases/tag/v0.2.0","draft":false,"prerelease":false,"assets":[{"name":"MacInBox.zip","browser_download_url":"https://evil.example/MacInBox.zip"}]}
+        """.utf8)
+        guard (try? AppUpdater.evaluateRelease(data: samePayload, statusCode: 200, currentVersion: "0.1.0")) == nil,
+              (try? AppUpdater.evaluateRelease(data: prePayload, statusCode: 200, currentVersion: "0.1.0")) == nil,
+              let update = try? AppUpdater.evaluateRelease(data: newerPayload, statusCode: 200, currentVersion: "0.1.0"),
+              update.version == v020, update.assetName == "MacInBox.zip" else {
+            exit(22)
+        }
+        do {
+            _ = try AppUpdater.evaluateRelease(data: untrustedPayload, statusCode: 200, currentVersion: "0.1.0")
+            exit(22)
+        } catch UpdaterError.untrustedDownloadHost {
+            // Expected rejection for non-GitHub hosts.
+        } catch {
+            exit(22)
+        }
+
+        guard let info = try? BundleVerifier.signingInfo(at: Bundle.main.bundleURL),
+              info.identifier == (Bundle.main.bundleIdentifier ?? "local.macinbox.app") else {
+            exit(23)
+        }
+
+        guard (try? BundleVerifier.evaluateTeamTransition(currentTeamID: "TEAM1", candidateTeamID: "TEAM1")) == .valid(teamID: "TEAM1"),
+              (try? BundleVerifier.evaluateTeamTransition(currentTeamID: nil, candidateTeamID: nil)) == .valid(teamID: nil),
+              (try? BundleVerifier.evaluateTeamTransition(currentTeamID: nil, candidateTeamID: "TEAM1")) == .valid(teamID: "TEAM1"),
+              (try? BundleVerifier.evaluateTeamTransition(currentTeamID: "TEAM1", candidateTeamID: nil)) == .requiresAdhocConfirmation(currentTeamID: "TEAM1") else {
+            exit(24)
+        }
+        do {
+            _ = try BundleVerifier.evaluateTeamTransition(currentTeamID: "TEAM1", candidateTeamID: "TEAM2")
+            exit(24)
+        } catch UpdaterError.teamMismatch {
+            // Expected hard rejection when signing teams diverge.
+        } catch {
+            exit(24)
+        }
+        print("MacInBox smoke: updater version, release, location and signature checks passed")
     }
 }

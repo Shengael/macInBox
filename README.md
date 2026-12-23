@@ -2,16 +2,40 @@
 
 Une boîte à outils personnelle pour macOS, dans une seule entrée de la barre des menus. Le code est en Swift. Il utilise les frameworks système et se compile localement sans dépendances tierces.
 
-## Compiler et ouvrir
+## Compiler et installer
 
 macOS 14 ou ultérieur et Xcode ou les outils de ligne de commande Apple avec Swift 5.9 ou ultérieur. Depuis ce dossier :
+
+```sh
+./Scripts/build-app.sh --install
+```
+
+Cette commande compile MacInBox, l’installe dans `/Applications/MacInBox.app` et l’ouvre. Pour simplement compiler dans `dist/MacInBox.app` sans l’installer :
 
 ```sh
 ./Scripts/build-app.sh
 open dist/MacInBox.app
 ```
 
-Le script signe l’app localement. Garde son chemin stable, par exemple en l’ouvrant depuis `dist`. Par défaut, la signature ad hoc dépend du binaire. Après une recompilation qui modifie le binaire, macOS peut encore afficher l’ancienne autorisation comme active tout en refusant la nouvelle compilation. Pour garder la même identité d’une compilation à l’autre, le script accepte une identité de signature déjà disponible via `MACINBOX_SIGN_IDENTITY`.
+Le script signe l’app localement en ad hoc (`-`) par défaut. Garde son chemin stable dans `/Applications`. Avec la signature ad hoc, le hash du binaire change à chaque recompilation ou mise à jour : macOS peut encore afficher l’ancienne autorisation comme active tout en refusant la nouvelle version. Pour garder la même identité d’une compilation à l’autre, passe une identité de signature disponible via `MACINBOX_SIGN_IDENTITY`.
+
+## Lancement au démarrage et mises à jour GitHub
+
+Dans **MacInBox → Réglages → Application** :
+
+- **Lancer au démarrage de macOS** enregistre l’app comme élément d’ouverture via `SMAppService.mainApp` (disponible lorsque l’app est installée dans `/Applications` ou `~/Applications`).
+- **Mises à jour GitHub** vérifie `https://api.github.com/repos/Shengael/macInBox/releases/latest` (au lancement puis périodiquement si l’option automatique est active, ou à la demande depuis le menu **Vérifier les mises à jour…**). L’app télécharge `MacInBox.zip`, vérifie l’identifiant et la signature Apple (`SecStaticCode`), remplace atomiquement le bundle et relance MacInBox. Si l’Accessibilité était active avant une mise à jour ad hoc et n’est plus accordée au redémarrage, les Réglages s’ouvrent automatiquement.
+
+Pour publier une nouvelle version via GitHub Actions (`.github/workflows/release.yml`), pousse un tag `v*` :
+
+```sh
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+Le workflow compile un binaire universel (`arm64` + `x86_64`), génère `MacInBox.zip` et `MacInBox.zip.sha256` et publie la GitHub Release. Il signe en ad hoc par défaut et utilise un certificat si les secrets GitHub `MACOS_CERTIFICATE_P12` et `MACOS_CERTIFICATE_PASSWORD` sont configurés.
+
+*Note sur Gatekeeper* : lors d’un premier téléchargement manuel depuis un navigateur d’une version ad hoc, macOS peut afficher une alerte. Utilise **Réglages Système → Confidentialité et sécurité → Ouvrir quand même** ou exécute `xattr -cr /Applications/MacInBox.app`.
 
 Si MacInBox affiche **Autoriser…** alors que son entrée est active dans les réglages macOS, retire l’ancienne entrée ou réinitialise uniquement son autorisation d’Accessibilité :
 
@@ -43,3 +67,4 @@ La liste inclut les fenêtres hors du Space actif que Quartz expose. La sélecti
 - `Settings.swift` gère les préférences et la combinaison de sortie.
 - `Input.swift` gère le filtre temporaire et les écrans noirs.
 - `Picker.swift` et `Windows.swift` gèrent le sélecteur, l’inventaire et les aperçus.
+- `Updater.swift` gère l’emplacement `/Applications`, le lancement au démarrage (`SMAppService`) et les mises à jour depuis GitHub Releases.
