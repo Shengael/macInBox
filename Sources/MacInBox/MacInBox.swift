@@ -18,6 +18,7 @@ struct MacInBox {
 @MainActor
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settings = Preferences()
+    private let caffeine = Caffeine()
     private let cleaner = Cleaner()
     private let picker = Picker()
     private let updater = AppUpdater()
@@ -46,6 +47,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
         self.statusItem = statusItem
 
+        caffeine.onStateChange = { [weak self] in self?.updateStatusItem() }
         cleaner.onFinish = { [weak self] key in self?.finishCleaning(releasing: key) }
         picker.onClose = { [weak self] in self?.tabGesture = nil }
         picker.onChoose = { target in
@@ -80,6 +82,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         observers.append(workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.cleaner.finish() }
         })
+        observers.append(workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.caffeine.refreshAfterWake() }
+        })
         pollTimer = schedule(every: 1) { [weak self] in self?.refreshInput() }
         previewTimer = schedule(every: 5) { [weak self] in self?.refreshPreviews() }
         updateTimer = schedule(every: 6 * 3600) { [weak self] in
@@ -99,6 +104,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         observers.removeAll()
         cleaner.onFinish = nil
         cleaner.finish()
+        caffeine.stop()
         input.stop()
         picker.close()
         picker.clearPreviews()
@@ -106,13 +112,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        if settings.showCaffeine {
+            addCaffeineItems(to: menu)
+        }
         if settings.showCleaner {
             addMenuItem("Mode nettoyage…", action: #selector(showCleaner), image: "sparkles", to: menu)
         }
         if settings.showSwitcher {
             addMenuItem("Vue des fenêtres", action: #selector(showPicker), image: "macwindow.on.rectangle", to: menu)
         }
-        if settings.showCleaner || settings.showSwitcher { menu.addItem(.separator()) }
+        if settings.showCaffeine || settings.showCleaner || settings.showSwitcher { menu.addItem(.separator()) }
         addMenuItem("Réglages…", action: #selector(showSettings), key: ",", to: menu)
         if let update = updater.availableUpdate {
             addMenuItem("Mise à jour disponible (\(update.version))…", action: #selector(checkUpdatesFromMenu),
@@ -128,6 +137,83 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.target = action == #selector(NSApplication.terminate(_:)) ? NSApp : self
         if let image { item.image = NSImage(systemSymbolName: image, accessibilityDescription: nil) }
         menu.addItem(item)
+    }
+
+    private func addCaffeineItems(to menu: NSMenu) {
+        let toggleTitle: String
+        let toggleImage: String
+        let toggleState: NSControl.StateValue
+        if caffeine.isActive {
+            toggleTitle = caffeine.remainingTimeLabel.map { "Anti-veille actif (\($0))" } ?? "Anti-veille actif"
+            toggleImage = "cup.and.saucer.fill"
+            toggleState = .on
+        } else {
+            toggleTitle = settings.caffeineDuration == .indefinite
+                ? "Empêcher la veille"
+                : "Empêcher la veille (\(settings.caffeineDuration.shortLabel))"
+            toggleImage = "cup.and.saucer"
+            toggleState = .off
+        }
+        let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(toggleCaffeine), keyEquivalent: "")
+        toggleItem.target = self
+        toggleItem.image = NSImage(systemSymbolName: toggleImage, accessibilityDescription: nil)
+        toggleItem.state = toggleState
+        menu.addItem(toggleItem)
+
+        let durationItem = NSMenuItem(title: "Empêcher la veille pendant", action: nil, keyEquivalent: "")
+        durationItem.image = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
+        let submenu = NSMenu()
+        for duration in CaffeineDuration.allCases {
+            let item = NSMenuItem(title: duration.label, action: #selector(selectCaffeineDuration(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = duration.rawValue
+            if caffeine.isActive && caffeine.activeDuration == duration {
+                item.state = .on
+            }
+            submenu.addItem(item)
+        }
+        if caffeine.isActive {
+            submenu.addItem(.separator())
+            let stopItem = NSMenuItem(title: "Désactiver", action: #selector(stopCaffeine), keyEquivalent: "")
+            stopItem.target = self
+            submenu.addItem(stopItem)
+        }
+        durationItem.submenu = submenu
+        menu.addItem(durationItem)
+    }
+
+    private func updateStatusItem() {
+        guard let button = statusItem?.button else { return }
+        if caffeine.isActive {
+            let image = NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: "Anti-veille actif")
+            image?.isTemplate = true
+            button.image = image
+            button.imagePosition = .imageLeading
+            button.title = "MacInBox"
+            button.toolTip = "MacInBox — \(caffeine.statusLabel)"
+        } else {
+            button.image = nil
+            button.title = "MacInBox"
+            button.toolTip = "MacInBox"
+        }
+    }
+
+    @objc private func toggleCaffeine() {
+        if !caffeine.toggle(defaultDuration: settings.caffeineDuration,
+                             keepDisplayAwake: settings.caffeineKeepDisplayAwake) {
+            showAlert("Anti-veille indisponible", "Impossible de lancer /usr/bin/caffeinate.")
+        }
+    }
+
+    @objc private func selectCaffeineDuration(_ sender: NSMenuItem) {
+        guard let duration = CaffeineDuration(rawValue: sender.tag) else { return }
+        if !caffeine.start(duration: duration, keepDisplayAwake: settings.caffeineKeepDisplayAwake) {
+            showAlert("Anti-veille indisponible", "Impossible de lancer /usr/bin/caffeinate.")
+        }
+    }
+
+    @objc private func stopCaffeine() {
+        caffeine.stop()
     }
 
     @objc private func showCleaner() {
@@ -170,9 +256,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func showSettings() {
         if settingsWindow == nil {
-            let view = SettingsView(preferences: settings, updater: updater, checkPermissions: refreshServices,
+            let view = SettingsView(preferences: settings, updater: updater, caffeine: caffeine,
+                                    checkPermissions: refreshServices,
                                     authorizeAccessibility: authorizeAccessibility, authorizeCapture: authorizeCapture,
-                                    installToApplications: installToApplications)
+                                    installToApplications: installToApplications, toggleCaffeine: toggleCaffeine)
             let window = NSWindow(contentViewController: NSHostingController(rootView: view))
             window.title = "Réglages de MacInBox"
             window.styleMask = [.titled, .closable]
@@ -266,6 +353,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refreshServices() {
+        caffeine.updateKeepDisplayAwake(settings.caffeineKeepDisplayAwake)
         refreshInput()
         if !settings.previewsEnabled { picker.clearPreviews() }
         else { refreshPreviews() }
@@ -428,7 +516,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             exit(1)
         }
         menuNeedsUpdate(menu)
-        let expectedVisibleItems = 3 + (settings.showCleaner ? 1 : 0) + (settings.showSwitcher ? 1 : 0)
+        let expectedVisibleItems = 3 + (settings.showCaffeine ? 2 : 0) + (settings.showCleaner ? 1 : 0) + (settings.showSwitcher ? 1 : 0)
         guard menu.items.filter({ !$0.isSeparatorItem }).count == expectedVisibleItems else { exit(2) }
         picker.open(scope: nil, step: nil, includePreviews: false)
         guard picker.isVisible else { exit(3) }
@@ -448,10 +536,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         smokeTestInventory()
         smokeTestTabGestures()
         smokeTestUpdater()
+        smokeTestCaffeine(menu: menu)
 
+        guard caffeine.start(seconds: 1, keepDisplayAwake: false) else { exit(28) }
         // Check the visible countdown without installing a system input filter.
         var countdownSteps = 0
-        cleaner.onFinish = { _ in
+        cleaner.onFinish = { [weak self] _ in
+            guard let self, !self.caffeine.isActive, self.statusItem?.button?.image == nil else { exit(28) }
             guard countdownSteps == 6 else { exit(7) }
             print("MacInBox smoke: menu, picker and countdown 5–1 on \(Int(screen.frame.width))×\(Int(screen.frame.height))")
             NSApp.terminate(nil)
@@ -616,5 +707,35 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             exit(24)
         }
         print("MacInBox smoke: updater version, release, location and signature checks passed")
+    }
+
+    private func smokeTestCaffeine(menu: NSMenu) {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        guard Caffeine.arguments(keepDisplayAwake: true, timeoutSeconds: nil, watchedPID: pid) == ["-d", "-i", "-w", String(pid)],
+              Caffeine.arguments(keepDisplayAwake: false, timeoutSeconds: 900, watchedPID: pid) == ["-i", "-t", "900", "-w", String(pid)] else {
+            exit(25)
+        }
+        guard Caffeine.formatRemaining(45) == "45 s",
+              Caffeine.formatRemaining(900) == "15 min",
+              Caffeine.formatRemaining(3600) == "1 h",
+              Caffeine.formatRemaining(5400) == "1 h 30" else {
+            exit(26)
+        }
+        guard caffeine.start(duration: .minutes15, keepDisplayAwake: true),
+              caffeine.isActive,
+              let caffeinatePID = caffeine.processIdentifier,
+              kill(caffeinatePID, 0) == 0,
+              statusItem?.button?.image != nil else {
+            exit(27)
+        }
+        if settings.showCaffeine {
+            menuNeedsUpdate(menu)
+            guard menu.items.first?.state == .on else { exit(27) }
+        }
+        caffeine.stop()
+        guard !caffeine.isActive, statusItem?.button?.image == nil else {
+            exit(27)
+        }
+        print("MacInBox smoke: caffeine arguments, formatting, toggle and menu indicator checks passed")
     }
 }

@@ -46,6 +46,13 @@ final class Preferences: ObservableObject {
     @Published var cleaningDuration = 120 {
         didSet { defaults.set(cleaningDuration, forKey: "cleaningDuration") }
     }
+    @Published var showCaffeine = true { didSet { defaults.set(showCaffeine, forKey: "showCaffeine") } }
+    @Published var caffeineDuration: CaffeineDuration = .indefinite {
+        didSet { defaults.set(caffeineDuration.rawValue, forKey: "caffeineDuration") }
+    }
+    @Published var caffeineKeepDisplayAwake = true {
+        didSet { defaults.set(caffeineKeepDisplayAwake, forKey: "caffeineKeepDisplayAwake") }
+    }
     @Published var showCleaner = true { didSet { defaults.set(showCleaner, forKey: "showCleaner") } }
     @Published var showSwitcher = true { didSet { defaults.set(showSwitcher, forKey: "showSwitcher") } }
     @Published var switcherEnabled = false { didSet { defaults.set(switcherEnabled, forKey: "switcherEnabled") } }
@@ -65,6 +72,11 @@ final class Preferences: ObservableObject {
         self.defaults = defaults
         let storedDuration = defaults.integer(forKey: "cleaningDuration")
         if Self.cleaningDurations.contains(storedDuration) { cleaningDuration = storedDuration }
+        self.showCaffeine = defaults.object(forKey: "showCaffeine") as? Bool ?? true
+        if defaults.object(forKey: "caffeineDuration") != nil {
+            self.caffeineDuration = CaffeineDuration(rawValue: defaults.integer(forKey: "caffeineDuration")) ?? .indefinite
+        }
+        self.caffeineKeepDisplayAwake = defaults.object(forKey: "caffeineKeepDisplayAwake") as? Bool ?? true
         self.showCleaner = defaults.object(forKey: "showCleaner") as? Bool ?? true
         self.showSwitcher = defaults.object(forKey: "showSwitcher") as? Bool ?? true
         self.switcherEnabled = defaults.bool(forKey: "switcherEnabled")
@@ -83,6 +95,7 @@ final class Preferences: ObservableObject {
 struct SettingsView: View {
     @ObservedObject var preferences: Preferences
     @ObservedObject var updater: AppUpdater
+    @ObservedObject var caffeine: Caffeine
     @State private var recorder: Any?
     @State private var recording = false
     @State private var invalidShortcut = false
@@ -95,6 +108,7 @@ struct SettingsView: View {
     let authorizeAccessibility: () -> Void
     let authorizeCapture: () -> Void
     let installToApplications: () -> Void
+    let toggleCaffeine: () -> Void
 
     var body: some View {
         Form {
@@ -159,8 +173,25 @@ struct SettingsView: View {
                 }
             }
             Section("Barre des menus") {
+                Toggle("Afficher Anti-veille", isOn: $preferences.showCaffeine)
                 Toggle("Afficher Mode nettoyage", isOn: $preferences.showCleaner)
                 Toggle("Afficher Vue des fenêtres", isOn: $preferences.showSwitcher)
+            }
+            Section("Anti-veille") {
+                LabeledContent("État") {
+                    HStack(spacing: 10) {
+                        Text(caffeine.statusLabel).foregroundStyle(.secondary)
+                        Button(caffeine.isActive ? "Désactiver" : "Activer", action: toggleCaffeine)
+                    }
+                }
+                SwiftUI.Picker("Durée par défaut", selection: $preferences.caffeineDuration) {
+                    ForEach(CaffeineDuration.allCases) { duration in
+                        Text(duration.label).tag(duration)
+                    }
+                }
+                Toggle("Garder aussi l’écran allumé", isOn: $preferences.caffeineKeepDisplayAwake)
+                Text("Utilise caffeinate pour empêcher la veille automatique pendant une tâche longue. La veille reste libérée si MacInBox quitte.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Mode nettoyage") {
                 SwiftUI.Picker("Durée", selection: $preferences.cleaningDuration) {
@@ -200,7 +231,7 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .padding(8)
-        .frame(width: 520, height: 640)
+        .frame(width: 520, height: 680)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in stopRecording() }
         .onDisappear(perform: stopRecording)

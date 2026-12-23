@@ -53,6 +53,7 @@ Pour réinitialiser l’autorisation des vignettes, quitte MacInBox, exécute la
 
 ## Utiliser MacInBox
 
+- **Anti-veille**. Clique sur **Empêcher la veille** pour empêcher la mise en veille du Mac en un clic (via `/usr/bin/caffeinate -w <pid>`), ou choisis une durée dans **Empêcher la veille pendant**. Une icône tasse s’affiche à côté de `MacInBox` dans la barre des menus tant que la session est active. Les réglages permettent de choisir la durée par défaut et de garder ou non l’écran allumé. La veille est automatiquement libérée lorsque la session se termine ou si MacInBox quitte.
 - **Mode nettoyage**. Clique sur **Démarrer** pour rendre les écrans noirs pendant 120 secondes par défaut. Les cinq dernières secondes s’affichent en grand au centre de chaque écran. Le filtre bloque le clavier et les événements de pointage qu’il reçoit, y compris ceux d’une souris externe. Pour sortir plus tôt, maintiens **⌃⌥Échap** pendant 3 secondes. Les réglages permettent de choisir la durée et la combinaison. Le filtre est retiré à la fin de la session, à la fermeture de l’app et si macOS le désactive pendant la session. Les gestes gérés en dehors du filtre Quartz et les touches matérielles comme Touch ID ou le bouton d’alimentation dépendent du Mac.
 - **Vue des fenêtres**. Ouvre-la depuis le menu ou active les raccourcis dans les réglages. Un **⌘Tab** bref revient à l’app précédente. Un **⌥Tab** bref passe à l’autre fenêtre de l’app active. Dans les deux cas, maintiens le modificateur pendant 160 ms après avoir appuyé sur **Tab** pour afficher les vignettes. Ajoute **⇧** pour reculer, relâche le modificateur pour choisir, ou utilise la recherche, les flèches, Entrée et Échap.
 - **Barre des menus**. Tu peux masquer chaque outil dans les réglages. L’activation des raccourcis du sélecteur est indépendante de sa visibilité dans le menu.
@@ -68,3 +69,4 @@ La liste inclut les fenêtres hors du Space actif que Quartz expose. La sélecti
 - `Input.swift` gère le filtre temporaire et les écrans noirs.
 - `Picker.swift` et `Windows.swift` gèrent le sélecteur, l’inventaire et les aperçus.
 - `Updater.swift` gère l’emplacement `/Applications`, le lancement au démarrage (`SMAppService`) et les mises à jour depuis GitHub Releases.
+- `Caffeine.swift` gère l’anti-veille autour de `caffeinate`.
