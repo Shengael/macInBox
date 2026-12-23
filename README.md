@@ -53,6 +53,7 @@ Pour réinitialiser l’autorisation des vignettes, quitte MacInBox, exécute la
 
 ## Utiliser MacInBox
 
+- **Moniteur système**. Le haut du menu affiche la charge du CPU et du GPU avec leur température, la mémoire, la pression et le swap, les débits réseau et disque, l’espace libre, les ventilateurs et la batterie (temps restant, puissance, santé, cycles). Les réglages permettent d’afficher en plus le CPU, la mémoire, le GPU, la température ou le réseau à côté de `MacInBox` dans la barre. Le relevé a lieu toutes les 2 secondes, et seulement lorsque le menu est ouvert si aucune valeur n’est affichée dans la barre. Tout est lu localement, sans autorisation supplémentaire. Les ventilateurs sont en lecture seule. La température est la moyenne des capteurs que le Mac expose. Leurs noms ne sont pas documentés par Apple, donc la valeur peut différer de celle d’un autre outil ou manquer sur une nouvelle puce.
 - **Anti-veille**. Clique sur **Empêcher la veille** pour empêcher la mise en veille du Mac en un clic (via `/usr/bin/caffeinate -w <pid>`), ou choisis une durée dans **Empêcher la veille pendant**. Une icône tasse s’affiche à côté de `MacInBox` dans la barre des menus tant que la session est active. Les réglages permettent de choisir la durée par défaut et de garder ou non l’écran allumé. La veille est automatiquement libérée lorsque la session se termine ou si MacInBox quitte.
 - **Mode nettoyage**. Clique sur **Démarrer** pour rendre les écrans noirs pendant 120 secondes par défaut. Les cinq dernières secondes s’affichent en grand au centre de chaque écran. Le filtre bloque le clavier et les événements de pointage qu’il reçoit, y compris ceux d’une souris externe. Pour sortir plus tôt, maintiens **⌃⌥Échap** pendant 3 secondes. Les réglages permettent de choisir la durée et la combinaison. Le filtre est retiré à la fin de la session, à la fermeture de l’app et si macOS le désactive pendant la session. Les gestes gérés en dehors du filtre Quartz et les touches matérielles comme Touch ID ou le bouton d’alimentation dépendent du Mac.
 - **Vue des fenêtres**. Ouvre-la depuis le menu ou active les raccourcis dans les réglages. Un **⌘Tab** bref revient à l’app précédente. Un **⌥Tab** bref passe à l’autre fenêtre de l’app active. Dans les deux cas, maintiens le modificateur pendant 160 ms après avoir appuyé sur **Tab** pour afficher les vignettes. Ajoute **⇧** pour reculer, relâche le modificateur pour choisir, ou utilise la recherche, les flèches, Entrée et Échap.
@@ -70,3 +71,7 @@ La liste inclut les fenêtres hors du Space actif que Quartz expose. La sélecti
 - `Picker.swift` et `Windows.swift` gèrent le sélecteur, l’inventaire et les aperçus.
 - `Updater.swift` gère l’emplacement `/Applications`, le lancement au démarrage (`SMAppService`) et les mises à jour depuis GitHub Releases.
 - `Caffeine.swift` gère l’anti-veille autour de `caffeinate`.
+- `SystemMonitor.swift` gère les mesures système et leur affichage dans le menu.
+- `SMC.swift` lit les températures et les ventilateurs.
+
+Les méthodes de mesure du moniteur système s’inspirent de [Stats](https://github.com/exelban/stats) de Serhiy Mytrovtsiy (licence MIT).

@@ -19,6 +19,7 @@ struct MacInBox {
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settings = Preferences()
     private let caffeine = Caffeine()
+    private let monitor = SystemMonitor()
     private let cleaner = Cleaner()
     private let picker = Picker()
     private let updater = AppUpdater()
@@ -26,6 +27,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self?.handleInput(type: type, event: event) ?? false
     }
     private var statusItem: NSStatusItem?
+    private var statsItem: NSMenuItem?
+    private var menuIsOpen = false
     private var settingsWindow: NSWindow?
     private var changes: AnyCancellable?
     private var observers: [NSObjectProtocol] = []
@@ -42,12 +45,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "MacInBox"
         statusItem.button?.toolTip = "MacInBox"
+        // Fixed-width digits keep the neighbouring menu bar items from shifting.
+        statusItem.button?.font = .monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular)
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
         self.statusItem = statusItem
 
         caffeine.onStateChange = { [weak self] in self?.updateStatusItem() }
+        monitor.onUpdate = { [weak self] in
+            self?.updateStatusItem()
+            self?.resizeStatsView()
+        }
         cleaner.onFinish = { [weak self] key in self?.finishCleaning(releasing: key) }
         picker.onClose = { [weak self] in self?.tabGesture = nil }
         picker.onChoose = { target in
@@ -105,6 +114,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cleaner.onFinish = nil
         cleaner.finish()
         caffeine.stop()
+        monitor.stop()
         input.stop()
         picker.close()
         picker.clearPreviews()
@@ -112,6 +122,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        statsItem = nil
+        if settings.showStats {
+            addStatsItem(to: menu)
+            menu.addItem(.separator())
+        }
         if settings.showCaffeine {
             addCaffeineItems(to: menu)
         }
@@ -130,6 +145,39 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             addMenuItem("Vérifier les mises à jour…", action: #selector(checkUpdatesFromMenu), to: menu)
         }
         addMenuItem("Quitter MacInBox", action: #selector(NSApplication.terminate(_:)), key: "q", to: menu)
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        menuIsOpen = true
+        refreshMonitor()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        menuIsOpen = false
+        refreshMonitor()
+    }
+
+    private func addStatsItem(to menu: NSMenu) {
+        let item = NSMenuItem()
+        let view = NSHostingView(rootView: StatsMenuView(monitor: monitor))
+        view.setFrameSize(view.fittingSize)
+        item.view = view
+        menu.addItem(item)
+        statsItem = item
+    }
+
+    /// Rows such as the battery or the fans only appear after the first reading.
+    private func resizeStatsView() {
+        guard menuIsOpen, let view = statsItem?.view else { return }
+        let size = view.fittingSize
+        if view.frame.size != size { view.setFrameSize(size) }
+    }
+
+    /// Nothing is measured while the menu is closed and the menu bar shows no value.
+    private func refreshMonitor() {
+        if !settings.barMetrics.isEmpty || (menuIsOpen && settings.showStats) { monitor.start() }
+        else { monitor.stop() }
+        updateStatusItem()
     }
 
     private func addMenuItem(_ title: String, action: Selector, key: String = "", image: String? = nil, to menu: NSMenu) {
@@ -184,16 +232,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateStatusItem() {
         guard let button = statusItem?.button else { return }
+        let metrics = BarMetric.allCases.filter(settings.barMetrics.contains).compactMap { $0.text(monitor.snapshot) }
+        button.title = (["MacInBox"] + metrics).joined(separator: "  ")
         if caffeine.isActive {
             let image = NSImage(systemSymbolName: "cup.and.saucer.fill", accessibilityDescription: "Anti-veille actif")
             image?.isTemplate = true
             button.image = image
             button.imagePosition = .imageLeading
-            button.title = "MacInBox"
             button.toolTip = "MacInBox — \(caffeine.statusLabel)"
         } else {
             button.image = nil
-            button.title = "MacInBox"
             button.toolTip = "MacInBox"
         }
     }
@@ -354,6 +402,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshServices() {
         caffeine.updateKeepDisplayAwake(settings.caffeineKeepDisplayAwake)
+        refreshMonitor()
         refreshInput()
         if !settings.previewsEnabled { picker.clearPreviews() }
         else { refreshPreviews() }
@@ -516,7 +565,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             exit(1)
         }
         menuNeedsUpdate(menu)
-        let expectedVisibleItems = 3 + (settings.showCaffeine ? 2 : 0) + (settings.showCleaner ? 1 : 0) + (settings.showSwitcher ? 1 : 0)
+        let expectedVisibleItems = 3 + (settings.showStats ? 1 : 0) + (settings.showCaffeine ? 2 : 0) + (settings.showCleaner ? 1 : 0) + (settings.showSwitcher ? 1 : 0)
         guard menu.items.filter({ !$0.isSeparatorItem }).count == expectedVisibleItems else { exit(2) }
         picker.open(scope: nil, step: nil, includePreviews: false)
         guard picker.isVisible else { exit(3) }
@@ -537,6 +586,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         smokeTestTabGestures()
         smokeTestUpdater()
         smokeTestCaffeine(menu: menu)
+        smokeTestStats()
+        monitor.start()
 
         guard caffeine.start(seconds: 1, keepDisplayAwake: false) else { exit(28) }
         // Check the visible countdown without installing a system input filter.
@@ -544,6 +595,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cleaner.onFinish = { [weak self] _ in
             guard let self, !self.caffeine.isActive, self.statusItem?.button?.image == nil else { exit(28) }
             guard countdownSteps == 6 else { exit(7) }
+            // The monitor has been running since the start of the countdown.
+            let stats = self.monitor.snapshot
+            print("MacInBox smoke: \(stats)")
+            guard let cpu = stats.cpu, (0...1).contains(cpu),
+                  let memory = stats.memory, memory.used > 0, memory.used < memory.total,
+                  stats.network != nil, stats.disk != nil, let free = stats.diskFree, free > 0 else { exit(30) }
             print("MacInBox smoke: menu, picker and countdown 5–1 on \(Int(screen.frame.width))×\(Int(screen.frame.height))")
             NSApp.terminate(nil)
         }
@@ -709,6 +766,24 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         print("MacInBox smoke: updater version, release, location and signature checks passed")
     }
 
+    private func smokeTestStats() {
+        let before = ByteCounters(values: [1: (1_000, 500), 2: (9_000, 9_000)], time: 10)
+        // Drive 2 restarted from zero and drive 3 was just plugged in: neither may create a spike.
+        let after = ByteCounters(values: [1: (3_000, 1_500), 2: (10, 10), 3: (1_000_000, 1_000_000)], time: 12)
+        guard let rate = after.rate(since: before), rate.input == 1_000, rate.output == 500,
+              after.rate(since: nil) == nil, before.rate(since: after) == nil,
+              SMC.decode([0x00, 0x00, 0x48, 0x42], type: "flt ") == 50,
+              SMC.decode([0x32, 0x80], type: "sp78") == 50.5,
+              SMC.decode([0x12, 0xC0], type: "fpe2") == 1_200,
+              SMC.decode([0x32], type: "sp78") == nil,
+              StatsFormat.bytes(0) == "0 o", StatsFormat.bytes(1_250_000) == "1,2 Mo",
+              StatsFormat.bytes(32 * 1_073_741_824, base: 1024) == "32 Go",
+              StatsFormat.percent(0.126) == "13 %", StatsFormat.duration(minutes: 65) == "1 h 05" else {
+            exit(29)
+        }
+        print("MacInBox smoke: byte rates, sensor decoding and stats formatting checks passed")
+    }
+
     private func smokeTestCaffeine(menu: NSMenu) {
         let pid = ProcessInfo.processInfo.processIdentifier
         guard Caffeine.arguments(keepDisplayAwake: true, timeoutSeconds: nil, watchedPID: pid) == ["-d", "-i", "-w", String(pid)],
@@ -730,7 +805,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if settings.showCaffeine {
             menuNeedsUpdate(menu)
-            guard menu.items.first?.state == .on else { exit(27) }
+            guard menu.items.first(where: { $0.action == #selector(toggleCaffeine) })?.state == .on else { exit(27) }
         }
         caffeine.stop()
         guard !caffeine.isActive, statusItem?.button?.image == nil else {

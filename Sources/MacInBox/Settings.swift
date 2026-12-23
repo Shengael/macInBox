@@ -46,6 +46,10 @@ final class Preferences: ObservableObject {
     @Published var cleaningDuration = 120 {
         didSet { defaults.set(cleaningDuration, forKey: "cleaningDuration") }
     }
+    @Published var showStats = true { didSet { defaults.set(showStats, forKey: "showStats") } }
+    @Published var barMetrics: Set<BarMetric> = [.cpu, .memory] {
+        didSet { defaults.set(barMetrics.map(\.rawValue), forKey: "barMetrics") }
+    }
     @Published var showCaffeine = true { didSet { defaults.set(showCaffeine, forKey: "showCaffeine") } }
     @Published var caffeineDuration: CaffeineDuration = .indefinite {
         didSet { defaults.set(caffeineDuration.rawValue, forKey: "caffeineDuration") }
@@ -72,6 +76,10 @@ final class Preferences: ObservableObject {
         self.defaults = defaults
         let storedDuration = defaults.integer(forKey: "cleaningDuration")
         if Self.cleaningDurations.contains(storedDuration) { cleaningDuration = storedDuration }
+        self.showStats = defaults.object(forKey: "showStats") as? Bool ?? true
+        if let stored = defaults.stringArray(forKey: "barMetrics") {
+            self.barMetrics = Set(stored.compactMap(BarMetric.init))
+        }
         self.showCaffeine = defaults.object(forKey: "showCaffeine") as? Bool ?? true
         if defaults.object(forKey: "caffeineDuration") != nil {
             self.caffeineDuration = CaffeineDuration(rawValue: defaults.integer(forKey: "caffeineDuration")) ?? .indefinite
@@ -173,9 +181,22 @@ struct SettingsView: View {
                 }
             }
             Section("Barre des menus") {
+                Toggle("Afficher Moniteur système", isOn: $preferences.showStats)
                 Toggle("Afficher Anti-veille", isOn: $preferences.showCaffeine)
                 Toggle("Afficher Mode nettoyage", isOn: $preferences.showCleaner)
                 Toggle("Afficher Vue des fenêtres", isOn: $preferences.showSwitcher)
+            }
+            Section("Moniteur système") {
+                ForEach(BarMetric.allCases) { metric in
+                    Toggle("\(metric.label) dans la barre", isOn: Binding(
+                        get: { preferences.barMetrics.contains(metric) },
+                        set: { enabled in
+                            if enabled { preferences.barMetrics.insert(metric) } else { preferences.barMetrics.remove(metric) }
+                        }
+                    ))
+                }
+                Text("Les valeurs choisies restent visibles à côté de MacInBox et sont relevées toutes les 2 secondes. Sans valeur dans la barre, les mesures ne tournent que lorsque le menu est ouvert.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Anti-veille") {
                 LabeledContent("État") {
